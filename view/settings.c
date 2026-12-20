@@ -35,6 +35,7 @@ void settings_read(const char *path, analog_settings_t *s) {
     s->weak_picture = 1;
     s->flywheel = 1;
     s->hold_lost = 1;
+    s->enhance = 1;
     s->cp_offload = TG_CAPS_CP;
     s->hud_side = 3;                    /* Center */
     s->hud_vpos = 2;                    /* Top */
@@ -59,6 +60,7 @@ void settings_read(const char *path, analog_settings_t *s) {
         if (!strcmp(line, "sync_flywheel")) s->flywheel = on(v, 1);
         if (!strcmp(line, "hold_lost_lines")) s->hold_lost = on(v, 1);
         if (!strcmp(line, "temporal_filter")) s->temporal = on(v, 1);
+        if (!strcmp(line, "enhance_picture")) s->enhance = on(v, 1);
         if (!strcmp(line, "cp_offload")) s->cp_offload = TG_CAPS_CP ? on(v, 1) : 0;
         if (!strcmp(line, "hud_side")) s->hud_side = choice(v, HUD_SIDE, 3);
         if (!strcmp(line, "hud_vpos")) s->hud_vpos = choice(v, HUD_VPOS, 2);
@@ -67,11 +69,13 @@ void settings_read(const char *path, analog_settings_t *s) {
     fclose(f);
 }
 
-void settings_apply(const analog_settings_t *s, int *despike, int *steady, int *calm, int *lowpass, int *flywheel, int *hold) {
+void settings_apply(const analog_settings_t *s, int *despike, int *steady, int *calm, int *lowpass, int *flywheel, int *hold, int *weave, int *enhance) {
     *despike = s->click_filter;
     *steady = s->steady_black;
     *flywheel = s->flywheel;
     __atomic_store_n(hold, s->hold_lost, __ATOMIC_RELAXED);
+    __atomic_store_n(weave, s->enhance, __ATOMIC_RELAXED);
+    __atomic_store_n(enhance, s->enhance, __ATOMIC_RELAXED);
     __atomic_store_n(lowpass, s->channel_filter, __ATOMIC_RELAXED);
     __atomic_store_n(calm, s->temporal, __ATOMIC_RELAXED);
 }

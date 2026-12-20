@@ -243,6 +243,13 @@
       "live": true,
       "help": "Mixes still parts of the picture with the frame before: less grain, by the noise the decoder measures. Also mends the dots left by clicks of a weak signal. Applies at once."
     },
+    "enhance_picture": {
+      "type": "bool",
+      "label": "Enhance picture",
+      "default": true,
+      "live": true,
+      "help": "Sharper detail, deeper black for a camera that sends it pale, cleaner colour without false fringes on the flight controller's text, and still parts of the picture made of both fields of the camera, so that thin edges and text stand still. Sharpening and colour do less as noise grows. Applies at once."
+    },
     "search_on_open": {
       "type": "bool",
       "label": "Search on open",

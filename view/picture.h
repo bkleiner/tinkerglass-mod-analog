@@ -48,6 +48,7 @@ void field_lines_from_argb(field_t *f, const uint32_t *argb, int line0, int line
 #define BURST_GOES_ON 3
 #define BURST_LINES 32          /* torn lines, of the last few hundred, that are still bursts */
 #define HOLD_MAX 2
+#define DARK_BINS 80
 #define LOST_NOISE 15           /* line_noise of a line that is noise from end to end */
 typedef struct {
     int h;
@@ -55,14 +56,29 @@ typedef struct {
     int seen[2];                        /* fields of each parity mixed so far, to 2 */
     unsigned hist[64], hist_n;          /* this field's tip noise, in codes, of the lines away from the edges */
     int est, run;                       /* the last field's median and this line's running noise, x4 */
-    uint8_t above[FIELD_W];             /* the line before as the decoder drew it, before any repair */
+    int at;
+    uint8_t above[2][FIELD_W];          /* [at]: the line before as the decoder drew it, before any repair; the other is for this one */
     uint8_t click[2][FIELD_H][FIELD_W / 8];         /* the last field's click marks, by field->lower */
     uint8_t held[2][FIELD_H];           /* times in a row; HOLD_MAX also while there is nothing to hold */
     uint8_t y[2][FIELD_H][FIELD_W], c[2][2][FIELD_H][FIELD_W / 2];      /* by field->lower */
+    uint8_t shown[2][FIELD_H][FIELD_W]; /* by field->lower: y as shown, sharpened; the weave takes its lines from here */
+    uint8_t steep[FIELD_W / 2];         /* the line before's steepness of luma */
+    uint8_t above_c[2][FIELD_W / 2];    /* the line before's colour as smoothed */
+    unsigned dark[DARK_BINS], dark_n;   /* this field's luma below DARK_BINS, of every 8th pixel; pixels counted */
+    int lift;                           /* codes the camera's black lies too high, x256 */
+    int last;                           /* the last field's lower */
+    uint8_t moved[2][FIELD_H][FIELD_W]; /* by field->lower: how far a pixel was from the frame before, over 5 pixels */
+    uint8_t still[FIELD_H];             /* per line of this field: up to which of that it is noise */
 } calm_t;
 void field_calm(calm_t *m, field_t *f, int line0, int line1);     /* lines in order; line0 == 0 begins a field */
+/* What field_calm needs of the last fields for these lines, and what the weave does, into the cache: for the time before they
+ * come in. It changes nothing but when the memory is waited for. */
+void calm_ahead(const calm_t *m, int lower, int line0, int line1);
+void weave_ahead(const calm_t *m, int lower, int line0, int line1);
 extern int g_calm;                      /* 0: no mixing with the frame before (the setting temporal_filter) */
 extern int g_hold_lost;                 /* the setting hold_lost_lines */
+extern int g_enhance;                   /* sharper, cleaner and stronger colour (the setting enhance_picture) */
+extern int g_weave;                     /* still parts from both fields (the setting enhance_picture too) */
 
 /* The flight controller's OSD chip draws its text one line higher in every lower field, although the
  * field lies only half a line lower: scaled like the camera's picture, the text shakes by half a
@@ -80,12 +96,28 @@ typedef struct {
     uint8_t text[FIELD_H][PIC_WIDE / OSD_BLOCK];
     uint16_t white[2][FIELD_H];             /* per line: this field's and the one before */
     int h, lower, osd;                      /* osd > 0: the rule applies */
+    int alone;                              /* fields in a row that were not woven, to 2 */
     int taps_h, taps_out_h;                 /* field and picture heights the tables below are for */
     row_tap_t luma[2][PIC_H], text_taps[2][PIC_H], chroma[2][PIC_H / 2];  /* by lower */
     int16_t need[2][2][PIC_H / 2];          /* [lower][osd > 0][row / 2]: picture_ready's lowest line */
+    /* Weaving: the picture is made of both fields' lines, 2 h of them. This field's are every other one; between them
+     * lies the last field's line where nothing moved, and where something did one made from this field alone. What
+     * stands still is then the same picture in every field: alone, each field's 240 lines show thin edges and the OSD's
+     * text half a line higher or lower than the other's, 30 times a second. It needs no text rule: the chip's lines,
+     * a line off in one field, become pairs of equal lines, and the rows' filter is soft enough not to show them as
+     * steps. The colour stays the field's own. */
+    const calm_t *weave;                    /* NULL: this field alone */
+    row_tap_t frame[PIC_H];                 /* line: of the 2 h */
+    int16_t need_weave[2][PIC_H / 2];
+    _Alignas(64) uint8_t mid[RING][PIC_WIDE];   /* the lines between, scaled across (not in Native 2x), by line % RING */
+    int16_t mids[RING];                     /* the line in each, -1: none */
 } scaler_t;                                 /* one per thread of use */
 /* Before the field's first line */
 void picture_begin(scaler_t *s, const field_t *f);
+/* With field_calm's state before this field: can it be woven with the last one? */
+int picture_weaves(const calm_t *m, const field_t *f);
+/* If so, after picture_begin: weave it. m must not go on to the next field before this one's last rows are made. */
+void picture_weave(scaler_t *s, const calm_t *m);
 /* First across for the field's lines, then down for the picture's rows [row0, row1) (even numbers)
  * whose source lines (two above, two below) are done. Both can follow a field that is still
  * coming in. */

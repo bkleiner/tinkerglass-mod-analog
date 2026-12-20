@@ -5,6 +5,7 @@
  *   radio thread    samples from USB into a ring                             radio.c
  *   cleaning thread the receiver's DC offset, a piece of a frame at a time   offset.c
  *   main thread     FM and video decoding, line by line                      fm_cvbs_demod.c
+ *   filter thread   less grain, sharper, cleaner colour, line by line        picture.c (field_calm)
  *   scaler thread   each line into the panel-sized picture as it comes in,   picture.c
  *                   right into the one that is on the panel
  *   pacing thread   the panel's refresh, kept just behind those lines         pace.h
@@ -52,9 +53,9 @@
 /* Ahead of the goggles' other programs, which keep all four cores busy: with normal priority half of a
  * field's time went by waiting for a core. Above DJI's real-time threads too (dji_sys receives the radio's
  * messages at 19, four times a second: each took the decoder's or the scaler's core), under the kernel's interrupt
- * threads (50). Below the radio's thread (RADIO_PRIO); together the threads need less than two cores. */
+ * threads (50). Below the radio's thread (RADIO_PRIO); together the threads need about two cores. */
 #define PRIO_PACER 37
-#define PRIO_WORK  36                   /* cleaner, decoder, scaler: none takes another's core */
+#define PRIO_WORK  36                   /* cleaner, decoder, filter, scaler: none takes another's core */
 static void first_in_line(int prio) {
     const struct sched_param sp = { .sched_priority = prio };
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) setpriority(PRIO_PROCESS, 0, -10);
@@ -63,19 +64,23 @@ static void first_in_line(int prio) {
 static volatile int g_exit;
 static void on_signal(int s) { (void)s; g_exit = 1; }
 
-/* ---- decoder → scaler: fields that are still growing ---- */
+/* ---- decoder → filter → scaler: fields that are still growing ---- */
 #define FIELDS 3
 static struct {
-    pthread_mutex_t mu; pthread_cond_t cv;
+    pthread_mutex_t mu;
+    pthread_cond_t cv, fine;    /* for the filter / for the scaler */
     field_t f[FIELDS];
-    unsigned begun, taken;      /* fields started by the decoder / finished by the scaler */
+    unsigned begun, opened, taken;      /* fields started by the decoder / by the filter / finished by the scaler */
     int lines[FIELDS];          /* decoded so far */
+    int done[FIELDS];           /* filtered so far */
+    int weave[FIELDS];          /* it can be woven with the field before */
     double sent[FIELDS];        /* when the last of them was complete on the air, but for the radio's constant delay */
     int state[FIELDS];          /* GROWING, SHOW, or DROP */
     int clear[FIELDS];          /* SHOW: a clear picture */
     int quit;
-} P = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+} P = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .fine = PTHREAD_COND_INITIALIZER };
 enum { GROWING, SHOW, DROP };
+static calm_t g_filtered;               /* the filter's; the scaler weaves from it */
 
 static struct { unsigned shown, no_buffer, late; uint64_t lat_sum, lat_max, scale_us; } g_out;
 
@@ -229,14 +234,55 @@ static void show_black(void) {
     screen_push(b);
 }
 
+/* A field's filters. The scaler weaves the field it has from what is kept here of that field and the one before, which the next
+ * one is written over: so that one waits until the scaler is done. It is, in the vertical blanking, unless it is late. */
+#define FILTER_LINES 4                  /* at a time: the scaler begins with them while the next ones are filtered */
+static void *filter(void *arg) {
+    (void)arg;
+    calm_t *const m = &g_filtered;
+    first_in_line(PRIO_WORK);
+    for (unsigned n = 0;; n++) {
+        const unsigned i = n % FIELDS;
+        field_t *f = &P.f[i];
+        pthread_mutex_lock(&P.mu);
+        while ((P.begun == n || P.taken != n) && !P.quit) pthread_cond_wait(&P.cv, &P.mu);
+        if (!P.quit) {
+            P.weave[i] = picture_weaves(m, f);
+            P.opened++;
+            pthread_cond_signal(&P.fine);
+        }
+        pthread_mutex_unlock(&P.mu);
+        for (int l = 0;;) {
+            pthread_mutex_lock(&P.mu);
+            while (P.lines[i] == l && P.state[i] == GROWING && !P.quit) pthread_cond_wait(&P.cv, &P.mu);
+            const int have = P.lines[i], quit = P.quit;
+            pthread_mutex_unlock(&P.mu);
+            if (quit) return NULL;
+            if (have == l) break;       /* it has ended */
+            while (l < have) {
+                const int e = l + FILTER_LINES < have ? l + FILTER_LINES : have;
+                field_calm(m, f, l, e);
+                l = e;
+                pthread_mutex_lock(&P.mu);
+                P.done[i] = l;
+                pthread_cond_signal(&P.fine);
+                pthread_mutex_unlock(&P.mu);
+            }
+            calm_ahead(m, f->lower, l, l + 2);          /* two lines come at a time */
+        }
+    }
+}
+
+/* Under P.mu: the field is whole and filtered to its end, or still GROWING for the scaler */
+static int scaler_state(unsigned i) { return P.quit ? DROP : P.done[i] == P.lines[i] ? P.state[i] : GROWING; }
+
 static void *scaler(void *arg) {
     (void)arg;
     static scaler_t s;
-    static calm_t calm;
     first_in_line(PRIO_WORK);
     for (;;) {
         pthread_mutex_lock(&P.mu);
-        while (P.taken == P.begun && !P.quit) pthread_cond_wait(&P.cv, &P.mu);
+        while (P.taken == P.opened && !P.quit) pthread_cond_wait(&P.fine, &P.mu);
         const int quit = P.quit;
         const unsigned i = P.taken % FIELDS;
         pthread_mutex_unlock(&P.mu);
@@ -244,6 +290,7 @@ static void *scaler(void *arg) {
 
         field_t *f = &P.f[i];
         picture_begin(&s, f);
+        if (P.weave[i]) picture_weave(&s, &g_filtered);
         screen_buf_t *b = NULL;
         int lines = 0, rows = 0, state;
         unsigned late = 0;
@@ -259,10 +306,10 @@ static void *scaler(void *arg) {
         if (chase) b = screen_front();
         do {
             pthread_mutex_lock(&P.mu);
-            while (P.lines[i] == lines && P.state[i] == GROWING && !P.quit) pthread_cond_wait(&P.cv, &P.mu);
-            const int have = P.lines[i];
-            const double sent = P.sent[i];
-            state = P.quit ? DROP : P.state[i];
+            while (P.done[i] == lines && scaler_state(i) == GROWING) pthread_cond_wait(&P.fine, &P.mu);
+            const int have = P.done[i], last = P.lines[i];
+            const double sent = P.sent[i];              /* of line `last` */
+            state = scaler_state(i);
             pthread_mutex_unlock(&P.mu);
             if (state == DROP) break;
             if (!b && !(b = screen_get())) { g_out.no_buffer++; state = DROP; }
@@ -271,7 +318,6 @@ static void *scaler(void *arg) {
                 /* a few lines at a time: their scaled copies are still in the cache when used */
                 for (int l = lines; l < have || (state == SHOW && rows < g_height);) {
                     const int e = l + 8 < have ? l + 8 : have;
-                    field_calm(&calm, f, l, e);
                     picture_across(&s, f, l, e);
                     l = e;
                     const int r = state == SHOW && l >= have ? g_height : picture_ready(&s, f, rows, l);
@@ -282,7 +328,7 @@ static void *scaler(void *arg) {
                             const double t = (double)now_us();
                             pthread_mutex_lock(&G.mu);
                             if (G.p.vsync > 0) {
-                                const double w = pace_rows(&G.p, rows, t), all = t + w - (sent - (have - rows * f->h / g_height) * (f->h == 288 ? 64.0 : 63.5556));
+                                const double w = pace_rows(&G.p, rows, t), all = t + w - (sent - (last - rows * f->h / g_height) * (f->h == 288 ? 64.0 : 63.5556));
                                 if (chase) {
                                     if (w > pace_period(&G.p) - 2000) G.tears++;
                                     const double over = -(pace_off(&G.p, w) + G.p.aim);
@@ -298,6 +344,7 @@ static void *scaler(void *arg) {
             }
             lines = have;
             busy += now_us() - t0;
+            if (state == GROWING && s.weave) weave_ahead(s.weave, f->lower, lines, lines + 2);
         } while (state == GROWING);
 
         if (learn && state == SHOW) {
@@ -320,8 +367,9 @@ static void *scaler(void *arg) {
         } else if (b) screen_put_back(b);
         pthread_mutex_lock(&P.mu);
         /* a field we gave up on (no buffer) may still be growing: it is ours until it ends */
-        while (P.state[i] == GROWING && !P.quit) pthread_cond_wait(&P.cv, &P.mu);
+        while (scaler_state(i) == GROWING) pthread_cond_wait(&P.fine, &P.mu);
         P.taken++;
+        pthread_cond_signal(&P.cv);
         pthread_mutex_unlock(&P.mu);
     }
 }
@@ -384,7 +432,7 @@ static void field_begin(void) {
         V.f = &P.f[V.slot];
         V.f->h = D.out_h == 288 ? 288 : 240;
         V.f->lower = lower;
-        P.lines[V.slot] = 0; P.state[V.slot] = GROWING;
+        P.lines[V.slot] = P.done[V.slot] = 0; P.state[V.slot] = GROWING;
         P.begun++;
         pthread_cond_broadcast(&P.cv);
     } else g_out.late++;
@@ -450,6 +498,7 @@ static void field_end(uint64_t t_us) {
     pthread_mutex_lock(&P.mu);
     if (V.f) { P.state[V.slot] = SHOW; P.clear[V.slot] = clear; }
     pthread_cond_broadcast(&P.cv);
+    pthread_cond_signal(&P.fine);       /* the filter may have had its last line already */
     pthread_mutex_unlock(&P.mu);
     V.f = NULL;
 }
@@ -1063,8 +1112,8 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    int rc = 1, scaling = 0, cleaning = 0, pacing = 0;
-    pthread_t th, cl, pa;
+    int rc = 1, scaling = 0, filtering = 0, cleaning = 0, pacing = 0;
+    pthread_t th, fi, cl, pa;
     if (file && !(g_file = fopen(file, "rb"))) { perror(file); return 1; }
     if (!file && radio_open() < 0) return 1;
     const int fast = !file && g_auto && !fixed_flags;
@@ -1075,7 +1124,7 @@ int main(int argc, char **argv) {
     g_height = set.shape == PIC_SHAPE_2X ? PIC_2X_H : PIC_H;
     picture_init(g_width, g_height);
     fm_cvbs_init(&D, RADIO_RATE, 1);
-    settings_apply(&set, &D.despike, &D.steady_black, &g_calm, &g_lowpass, &D.flywheel, &g_hold_lost);
+    settings_apply(&set, &D.despike, &D.steady_black, &g_calm, &g_lowpass, &D.flywheel, &g_hold_lost, &g_weave, &g_enhance);
     D.no_weak = !set.weak_picture;
     if (screen_open(g_width, g_height, still_wanted) < 0) goto out;
     show_black();
@@ -1090,6 +1139,8 @@ int main(int argc, char **argv) {
     pacing = 1;
     if (pthread_create(&th, NULL, scaler, NULL) != 0) goto out;
     scaling = 1;
+    if (pthread_create(&fi, NULL, filter, NULL) != 0) goto out;
+    filtering = 1;
     if (later_start() < 0) goto out;
     if (!fixed_flags) {
         flags = (set.wide ? RADIO_FLAGS_20 : RADIO_FLAGS)
@@ -1162,7 +1213,7 @@ int main(int argc, char **argv) {
             if (__atomic_load_n(&g_set_read, __ATOMIC_ACQUIRE)) {
                 set = g_set_next;
                 __atomic_store_n(&g_set_read, 0, __ATOMIC_RELEASE);
-                settings_apply(&set, &D.despike, &D.steady_black, &g_calm, &g_lowpass, &D.flywheel, &g_hold_lost);
+                settings_apply(&set, &D.despike, &D.steady_black, &g_calm, &g_lowpass, &D.flywheel, &g_hold_lost, &g_weave, &g_enhance);
                 D.no_weak = !set.weak_picture;
             }
             later_call(LATER_READ, settings_fetch);
@@ -1177,8 +1228,9 @@ out:
     pthread_mutex_lock(&C.mu); C.end = 1; pthread_cond_broadcast(&C.cv); pthread_mutex_unlock(&C.mu);
     if (cleaning) pthread_join(cl, NULL);
     if (scaling) {
-        pthread_mutex_lock(&P.mu); P.quit = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
+        pthread_mutex_lock(&P.mu); P.quit = 1; pthread_cond_broadcast(&P.cv); pthread_cond_broadcast(&P.fine); pthread_mutex_unlock(&P.mu);
         pthread_join(th, NULL);
+        if (filtering) pthread_join(fi, NULL);
     }
     if (pacing) {
         pthread_mutex_lock(&G.mu); G.quit = 1; pthread_mutex_unlock(&G.mu);

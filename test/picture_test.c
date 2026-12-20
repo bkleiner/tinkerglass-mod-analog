@@ -4,7 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#define CALM_SUM 0x6b3cec33u
+#define SHOWN_SUM 0xfe7c40aeu
+#define CALM_SUM 0x5e02b89cu
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s: ", #c); printf(__VA_ARGS__); puts(""); } } while (0)
@@ -278,7 +279,245 @@ static void text_steady(void) {
     CHECK(fabs(at[1] - at[0]) < 0.5, "text moves %.2f rows between the fields", fabs(at[1] - at[0]));
 }
 
+/* ---- weaving ---- */
+/* The camera's picture on both fields' lines: an edge, stripes and a slope, `shift` pixels to the left */
+static int scene(int row, int x, int shift) {
+    x += shift;
+    if (row >= 100 && row < 103) return 200;                            /* thinner than two of a field's lines */
+    if (row >= 200 && row < 260) return (x / 24 + row / 5) & 1 ? 180 : 60;
+    return row > 300 + (x % 640) / 8 ? 150 : 70;
+}
+/* The chip's text: white with a black edge, the same line of it in both fields */
+static int text_at(int l, int x) {
+    if (l < 60 || l >= 78 || x < 200 || x >= 420) return -1;
+    const int cx = (x - 200) % 24, cl = l - 60;
+    return cx < 3 || cx > 15 ? -1 : cx < 5 || cx > 13 || cl < 2 || cl > 15 ? 30 : 235;
+}
+static void camera(int i, int h, int speed, int text) {
+    f.h = h; f.lower = i & 1;
+    memset(f.c, 128, sizeof f.c);
+    memset(f.noise, 0, sizeof f.noise);
+    for (int l = 0; l < h; l++) for (int x = 0; x < FIELD_W; x++) {
+        const int t = text ? text_at(l + f.lower, x) : -1;
+        f.y[l][x] = (uint8_t)(t >= 0 ? t : scene(2 * l + f.lower, x, i * speed));
+    }
+}
+static calm_t wm;
+/* As the scaler thread has it: lines come in pieces, and the rows that are ready go out */
+static void show(int pieces) {
+    picture_begin(&s, &f);
+    if (picture_weaves(&wm, &f)) picture_weave(&s, &wm);
+    for (int l = 0, rows = 0; l < f.h;) {
+        const int e = pieces && l + 8 < f.h ? l + 8 : f.h;
+        field_calm(&wm, &f, l, e);
+        picture_across(&s, &f, l, e);
+        l = e;
+        const int r = picture_ready(&s, &f, rows, l);
+        if (r > rows) picture_down(&s, &f, out, out + STRIDE * height, STRIDE, rows, r);
+        rows = r;
+    }
+}
+/* The mean difference of two pictures in a row, in codes, of the rows [a, b) of 480 */
+static double flutter(int h, int speed, int text, int on, int a, int b) {
+    static uint8_t was[sizeof out];
+    g_weave = on;
+    memset(&wm, 0, sizeof wm);
+    memset(&s, 0, sizeof s);
+    double sum = 0;
+    for (int i = 0; i < 40; i++) {
+        camera(i, h, speed, text);
+        memcpy(was, out, sizeof out);
+        show(1);
+    }
+    long n = 0;
+    for (int r = a * height / 480; r < b * height / 480; r++) for (int x = 200 * width / 640; x < 420 * width / 640; x++, n++) sum += abs(Y(r, x) - was[r * STRIDE + x]);
+    g_weave = 1;
+    return sum / n;
+}
+static void weaving(int w, int h_out) {
+    static uint8_t whole[sizeof out];
+    width = w; height = h_out;
+    picture_init(w, h_out);
+    for (int h = 240; h <= 288; h += 48) {
+        const double alone = flutter(h, 0, 1, 0, 60, 470), woven = flutter(h, 0, 1, 1, 60, 470);
+        /* enhanced, black is still being brought down, less than a code a field */
+        CHECK(alone > 2 && woven <= (g_enhance ? 0.3 : 0), "%dx%d, %d lines: a still picture moves by %.2f codes, alone %.2f", w, h_out, h, woven, alone);
+        /* every line fast enough to see: no line of the other field is left in it */
+        for (int i = 0; i < 12; i++) { camera(i, h, 7, 0); show(1); }
+        int comb = 0;
+        const int k = f.lower;
+        for (int l = 103; l < 127; l++) for (int x = 0; x < FIELD_W; x++) {
+            /* stripes 2.5 lines high: between two equal lines of this field lies that colour */
+            uint8_t line[FIELD_W];
+            if (!x) weave_mid(&s, &f, l, line);
+            if (!x) for (int q = 0; q < FIELD_W; q++) {
+                const int a = f.y[l - k][q], b = f.y[l - k + 1][q];
+                comb += a == b && f.y[l - k - 1][q] == a && f.y[l - k + 2][q] == a && abs(line[q] - a) > 12;
+            }
+        }
+        CHECK(!comb, "%dx%d, %d lines: %d pixels of the other field where the picture moves", w, h_out, h, comb);
+        /* the same in pieces as all at once */
+        calm_t *before = malloc(sizeof wm);
+        *before = wm;
+        memset(out, 0, sizeof out);
+        camera(12, h, 1, 1); show(0); memcpy(whole, out, sizeof out);
+        wm = *before;
+        memset(out, 0, sizeof out);
+        camera(12, h, 1, 1); show(1);
+        CHECK(!memcmp(whole, out, sizeof out), "%dx%d, %d lines: in pieces another picture", w, h_out, h);
+        free(before);
+    }
+    /* two fields of the same kind in a row (one lost, no interlace): this one alone */
+    camera(2, 240, 0, 0); show(1); camera(2, 240, 0, 0); show(1);
+    CHECK(!s.weave, "woven with a field of the same kind");
+}
+
+/* ---- sharper, cleaner colour ---- */
+/* Stripes 4 pixels wide at the left, a flat part with a step of text height, one colour all over */
+static void show_field(calm_t *m, int lower, int tip, int cb) {
+    f.h = 240; f.lower = lower;
+    memset(f.noise, 0, sizeof f.noise); memset(f.click, 0, sizeof f.click); memset(f.tip, tip, sizeof f.tip);
+    memset(f.c[0], cb, sizeof f.c[0]); memset(f.c[1], 128, sizeof f.c[1]);
+    for (int l = 0; l < 240; l++) for (int x = 0; x < FIELD_W; x++)
+        f.y[l][x] = (uint8_t)(x < 200 ? (x & 2 ? 120 : 100) : x < 400 ? 100 : x < 500 ? 24 : 200);
+    calm_all(m);
+}
+static int swing(void) { int lo = 255, hi = 0; for (int x = 100; x < 120; x++) { lo = mn(lo, f.y[100][x]); hi = mx(hi, f.y[100][x]); } return hi - lo; }
+static void shown(void) {
+    static calm_t m;
+    for (int on = 0; on < 2; on++) {
+        g_enhance = on;
+        memset(&m, 0, sizeof m);
+        for (int i = 0; i < 30; i++) show_field(&m, i & 1, 0, 168);
+        const int w = swing();
+        CHECK(on ? w > 24 : w == 20, "%d: stripes of 20 codes are %d", on, w);
+        CHECK(f.y[100][300] == (on ? 82 : 100) && f.c[0][100][150] == (on ? 171 : 168), "%d: flat parts, 100 (darker by the curve) and 168: %d %d", on, f.y[100][300], f.c[0][100][150]);
+        CHECK(f.c[0][100][250] == (on ? 128 : 168), "%d: the colour beside an edge as steep as the text's is %d", on, f.c[0][100][250]);
+        int lo = 255, hi = 0;
+        for (int x = 480; x < 520; x++) { lo = mn(lo, f.y[100][x]); hi = mx(hi, f.y[100][x]); }
+        CHECK(lo >= 24 - 12 * on && hi <= 200 + 12 * on, "%d: an edge from 24 to 200 goes from %d to %d", on, lo, hi);
+        CHECK(!memcmp(m.shown[1][100], f.y[100], FIELD_W) && m.y[1][100][101] == 100, "the weave has what is shown, the temporal filter what it was");
+    }
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 4; i++) show_field(&m, i & 1, 0, 88);
+    CHECK(f.c[0][100][150] == 85, "88 is %d", f.c[0][100][150]);
+    for (int i = 0; i < 4; i++) show_field(&m, i & 1, 0, 130);
+    CHECK(f.c[0][100][150] == 128, "two codes of colour are noise: %d", f.c[0][100][150]);
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 6; i++) show_field(&m, i & 1, 60, 168);
+    CHECK(swing() <= 20 && swing() >= 16 && f.c[0][100][150] == 166, "a weak link: nothing sharpened, colour no stronger: %d %d", swing(), f.c[0][100][150]);
+    /* colour in white as the text's none, in the dark less; blotches and grain of a camera in the dark are smoothed */
+    for (int k = 0; k < 3; k++) {
+        static const int grey[3] = { 235, 24, 120 };
+        double d[2] = { 0, 0 };
+        for (int on = 0; on < 2; on++) {
+            g_enhance = on;
+            memset(&m, 0, sizeof m);
+            rs = 5;
+            noisy_field(0, 0, flat_pic, 0);
+            memset(f.y, grey[k], sizeof f.y); memset(f.c, 168, sizeof f.c);
+            calm_all(&m);
+            if (on) CHECK(k == 0 ? f.c[0][100][150] == 128 : k == 1 ? f.c[0][100][150] < 145 && f.c[0][100][150] > 130 : f.c[0][100][150] == 171, "168 at luma %d is %d", grey[k], f.c[0][100][150]);
+            memset(&m, 0, sizeof m);
+            noisy_field(0, 2, flat_pic, 0); memset(f.tip, 0, sizeof f.tip);
+            calm_all(&m);
+            double mean = 0;                                  /* the curve makes it darker */
+            for (int l = 20; l < 220; l++) for (int x = 40; x < 280; x++) mean += f.y[l][x] / (200.0 * 240);
+            for (int l = 20; l < 220; l++) for (int x = 40; x < 280; x++) d[on] += abs(f.c[0][l][x] - 128) + fabs(f.y[l][x] - mean);
+        }
+        CHECK(d[1] < d[0] * 0.6, "grain: %.0f, was %.0f", d[1], d[0]);
+    }
+    /* a camera whose black is at 50: down to near black within seconds, white stays; back at once when something is black */
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 620; i++) {
+        noisy_field(i & 1, 0, flat_pic, 0);
+        for (int l = 0; l < 240; l++) { memset(f.y[l], 50, 100); memset(f.y[l] + 400, 235, 100); if (i >= 600) memset(f.y[l] + 100, 20, 60); }
+        const int was = m.lift;
+        calm_all(&m);
+        CHECK(abs(m.lift - was) <= (i < 600 ? 128 : 1024), "black moves by %d/256 codes in a field", m.lift - was);
+        if (i == 599) CHECK(f.y[100][50] <= 20 && f.y[100][450] == 235 && f.y[100][300] < 95, "50, 120 and 235 are %d, %d and %d", f.y[100][50], f.y[100][300], f.y[100][450]);
+    }
+    CHECK(f.y[100][50] >= 36 && f.y[100][130] >= 16, "with something black in it, 50 is %d", f.y[100][50]);
+    /* the OSD's white over a yellow wall, clipped by its colour to 218: no colour is left in it; the wall keeps its own */
+    memset(&m, 0, sizeof m);
+    noisy_field(0, 0, flat_pic, 0);
+    memset(f.y, 185, sizeof f.y); memset(f.c[0], 70, sizeof f.c[0]); memset(f.c[1], 140, sizeof f.c[1]);
+    for (int l = 90; l < 110; l++) memset(f.y[l] + 300, 218, 8);
+    calm_all(&m);
+    CHECK(f.c[0][100][151] == 128 && f.c[1][100][151] == 128 && f.c[0][100][50] < 72, "text over yellow is %d %d, the wall %d", f.c[0][100][151], f.c[1][100][151], f.c[0][100][50]);
+    /* dots of the colour carrier in the line under white text, turned every frame: gone; under text that went: no rest of it */
+    for (int gone = 0; gone < 2; gone++) {
+        int lo = 255, hi = 0;
+        memset(&m, 0, sizeof m);
+        for (int i = 0; i < 22; i++) {
+            noisy_field(i & 1, 0, flat_pic, 0);
+            memset(f.y, 165, sizeof f.y); memset(f.c, 128, sizeof f.c);
+            if (!gone || i < 20) for (int l = 90; l < 100; l++) for (int x = 300; x < 340; x++) f.y[l][x] = !gone || x % 8 < 4 ? 235 : 60;
+            if (!gone) for (int x = 300; x < 340; x++) f.y[100][x] = (uint8_t)(165 + lrint(35 * cos(x * 6.2832 / 3.4 + (i / 2 & 1) * 3.1416)));
+            calm_all(&m);
+        }
+        for (int x = 306; x < 334; x++) { const int v = f.y[gone ? 95 : 100][x]; lo = mn(lo, v); hi = mx(hi, v); }
+        CHECK(hi - lo <= 14, "%s differ by %d", gone ? "where text was, pixels" : "under text, pixels", hi - lo);
+    }
+    /* a white upright stroke, a bar beside it that ends: the line where both are no longer full white has no dark pixel in the stroke */
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 12; i++) {
+        noisy_field(i & 1, 0, flat_pic, 0);
+        memset(f.y, 110, sizeof f.y); memset(f.c, 128, sizeof f.c);
+        for (int l = 80; l < 120; l++) { memset(f.y[l] + 300, l == 100 ? 205 : 235, 8); if (l >= 95 && l < 100) memset(f.y[l] + 308, 235, 20); }
+        calm_all(&m);
+    }
+    CHECK(f.y[100][306] >= f.y[100][304] - 4, "beside the bar's end the stroke is %d, in its middle %d", f.y[100][306], f.y[100][304]);
+    /* the same from the goggles: the A of "ACRO", a narrow stroke, below its bar (2026-12-20; the 213 became 156) */
+    static const uint8_t stroke[3][12] = { { 89, 154, 210, 226, 233, 233, 234, 235, 235, 235, 235, 235 },
+        { 92, 153, 205, 213, 174, 111, 77, 60, 48, 44, 51, 84 }, { 87, 153, 206, 224, 183, 96, 47, 33, 23, 25, 26, 63 } };
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 12; i++) {
+        noisy_field(i & 1, 0, flat_pic, 0);
+        memset(f.y, 60, sizeof f.y); memset(f.c, 128, sizeof f.c);
+        for (int l = 80; l < 120; l++) memcpy(f.y[l] + 300, stroke[l < 100 ? 0 : l == 100 ? 1 : 2], 12);
+        calm_all(&m);
+    }
+    CHECK(f.y[100][303] >= 195, "the 213 of a narrow stroke below a bar is %d", f.y[100][303]);
+    static const uint8_t tops[2][12] = { { 33, 33, 34, 43, 40, 32, 28, 26, 24, 26, 27, 25 }, { 26, 34, 70, 142, 187, 204, 171, 105, 57, 35, 31, 28 } };
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 12; i++) {
+        noisy_field(i & 1, 0, flat_pic, 0);
+        memset(f.y, 30, sizeof f.y); memset(f.c, 128, sizeof f.c);
+        for (int l = 80; l < 120; l++) memcpy(f.y[l] + 300, tops[l >= 100], 12);
+        calm_all(&m);
+    }
+    CHECK(f.y[100][305] >= 185, "the 204 in the first line of a thin stroke is %d", f.y[100][305]);
+    /* false colour down a steep upright edge, the opposite one a frame later: neither red nor green */
+    int most = 0;
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 24; i++) {
+        noisy_field(i & 1, 0, flat_pic, 0);
+        memset(f.y, 150, sizeof f.y); memset(f.c, 128, sizeof f.c);
+        for (int l = 80; l < 120; l++) {
+            memset(f.y[l] + 300, 235, 4); memset(f.y[l] + 304, 20, 6); memset(f.y[l] + 310, 235, 4);
+            memset(f.c[1][l] + 148, i / 2 & 1 ? 158 : 98, 12);
+        }
+        calm_all(&m);
+        if (i >= 12) for (int l = 80; l < 120; l++) for (int x = 148; x < 160; x++) most = mx(most, abs(f.c[1][l][x] - 128));
+    }
+    CHECK(most <= 2, "false colour at an upright edge is %d", most);
+    /* the same with NEON */
+    uint32_t sum = 2166136261u;
+    rs = 21;
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 12; i++) {
+        noisy_field(i & 1, i < 6 ? 2 : 9, scene, i);
+        for (int l = 0; l < 240; l += 7) for (int x = 0; x < FIELD_W; x++) f.y[l][x] = (uint8_t)rnd();
+        calm_all(&m);
+        for (int l = 0; l < 240; l++) for (int x = 0; x < FIELD_W; x++) sum = (sum ^ f.y[l][x] ^ (uint32_t)f.c[x & 1][l][x / 2] << 8) * 16777619u;
+    }
+    CHECK(sum == SHOWN_SUM, "shown checksum %08x, not %08x", sum, SHOWN_SUM);
+    g_enhance = 0;
+}
+
 int main(void) {
+    g_enhance = 0;        /* shown() has it on */
     pictures(PIC_W, PIC_H, 0xfab9dd1du);
     pictures(PIC_WIDE, PIC_H, 0xdc6c90a7u);
     pictures(PIC_2X_W, PIC_2X_H, 0x17661987u);
@@ -298,6 +537,12 @@ int main(void) {
     grain();
     sparks();
     text_steady();
+    weaving(PIC_W, PIC_H);
+    weaving(PIC_WIDE, PIC_H);
+    weaving(PIC_2X_W, PIC_2X_H);
+    shown();
+    g_enhance = 1;    /* woven, sharpened lines stand as still */
+    weaving(PIC_W, PIC_H);
 
     puts(fails ? "FAIL" : "ok");
     return fails != 0;
